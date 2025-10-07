@@ -103,9 +103,14 @@ print(labels.shape)
 
 # Function to show an image
 def imshow(img):
-    img = img / 2 + 0.5     # Un-normalize the image from [-1, 1] to [0, 1]
+    # img: torch.Tensor (C,H,W) normalized with CIFAR-100 mean/std
+    img = img.clone().cpu()
     npimg = img.numpy()
-    plt.imshow(np.transpose(npimg, (1, 2, 0)))
+    mean = np.array([0.5071, 0.4867, 0.4408]).reshape(3,1,1)
+    std = np.array([0.2675, 0.2565, 0.2761]).reshape(3,1,1)
+    npimg = (npimg * std) + mean
+    npimg = np.transpose(npimg, (1, 2, 0))
+    plt.imshow(npimg)
     plt.show()
 # Define class names for CIFAR-100 (use fine_label names from the dataset)
 # torchvision's CIFAR100 stores class names in the dataset's 'classes' attribute
@@ -119,6 +124,8 @@ from torchsummary import summary
 use_cuda = torch.cuda.is_available()
 device = torch.device("cuda" if use_cuda else "cpu")
 print(device)
+if use_cuda:
+    torch.backends.cudnn.benchmark = True
 
 def ResNet44_44(num_classes=100):
     return Net(ResidualBlock, [7, 7, 7], num_classes=num_classes)   # depth = 44
@@ -134,42 +141,51 @@ train_losses = []
 test_losses = []
 train_acc = []
 test_acc = []
+train_losses_epoch = []
 
 def train(model, device, train_loader, optimizer, epoch, scheduler=None):
-  model.train()
-  pbar = tqdm(train_loader)
-  correct = 0
-  processed = 0
-  for batch_idx, (data, target) in enumerate(pbar):
-    # get samples
-    data, target = data.to(device), target.to(device)
+    model.train()
+    pbar = tqdm(train_loader)
+    correct = 0
+    processed = 0
+    batch_losses = []
+    for batch_idx, (data, target) in enumerate(pbar):
+        # get samples
+        data, target = data.to(device), target.to(device)
 
-    # Init
-    optimizer.zero_grad()
-    # In PyTorch, we need to set the gradients to zero before starting to do backpropragation because PyTorch accumulates the gradients on subsequent backward passes.
-    # Because of this, when you start your training loop, ideally you should zero out the gradients so that you do the parameter update correctly.
+        # Init
+        optimizer.zero_grad()
 
-    # Predict
-    y_pred = model(data)
+        # Predict
+        y_pred = model(data)
 
-    # Calculate loss (CrossEntropyLoss accepts raw logits)
-    loss = F.cross_entropy(y_pred, target)
-    train_losses.append(loss.item())
+        # Calculate loss (CrossEntropyLoss accepts raw logits)
+        loss = F.cross_entropy(y_pred, target)
+        batch_losses.append(loss.item())
+        train_losses.append(loss.item())
 
-    # Backpropagation
-    loss.backward()
-    optimizer.step()
-    # Step the scheduler per batch if provided (OneCycleLR steps every batch)
-    if scheduler is not None:
-        scheduler.step()
-    # Update pbar-tqdm
+        # Backpropagation
+        loss.backward()
+        optimizer.step()
 
-    pred = y_pred.argmax(dim=1, keepdim=True)  # get the index of the max log-probability
-    correct += pred.eq(target.view_as(pred)).sum().item()
-    processed += len(data)
+        # Step the scheduler per batch if provided (OneCycleLR steps every batch)
+        if scheduler is not None:
+            scheduler.step()
 
-    pbar.set_description(desc= f'Loss={loss.item()} Batch_id={batch_idx} Accuracy={100*correct/processed:0.2f}')
-    train_acc.append(100*correct/processed)
+        # Update pbar-tqdm
+        pred = y_pred.argmax(dim=1, keepdim=True)  # get the index of the max log-probability
+        correct += pred.eq(target.view_as(pred)).sum().item()
+        processed += len(data)
+
+        pbar.set_description(desc= f'Loss={loss.item()} Batch_id={batch_idx} Accuracy={100*correct/processed:0.2f}')
+        train_acc.append(100*correct/processed)
+
+    # epoch-level metrics
+    epoch_loss = float(np.mean(batch_losses)) if len(batch_losses) > 0 else 0.0
+    epoch_acc = 100. * correct / processed if processed > 0 else 0.0
+    # record epoch-level loss
+    train_losses_epoch.append(epoch_loss)
+    return epoch_loss, epoch_acc
 
 def test(model, device, test_loader):
     model.eval()
@@ -191,36 +207,41 @@ def test(model, device, test_loader):
         100. * correct / len(test_loader.dataset)))
 
     test_acc.append(100. * correct / len(test_loader.dataset))
+    epoch_acc = 100. * correct / len(test_loader.dataset)
+    return test_loss, epoch_acc
 
 # Train and test model
 #from torch.optim.lr_scheduler import StepLR
 from torch.optim.lr_scheduler import OneCycleLR
 
-#optimizer = optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
-optimizer = optim.AdamW(model.parameters(), lr=0.001, weight_decay=1e-4)
+# Switch to SGD + momentum (recommended baseline for ResNets)
+optimizer = optim.SGD(model.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4)
 EPOCHS = 60
 
-# Create OneCycleLR scheduler once (it expects to be stepped every batch)
+# OneCycleLR with a max_lr suitable for SGD
 scheduler = OneCycleLR(
     optimizer,
-    max_lr=0.01,
+    max_lr=0.1,
     epochs=EPOCHS,
     steps_per_epoch=len(train_loader),
     pct_start=0.3,
-    div_factor=25,
-    final_div_factor=10000.0
+    div_factor=10,
+    final_div_factor=100.
 )
 
 for epoch in range(EPOCHS):
     print("EPOCH:", epoch)
-    train(model, device, train_loader, optimizer, epoch, scheduler=scheduler)
-    test(model, device, test_loader)
-
-t = [t_items.item() for t_items in train_losses]
+    train_loss, train_accuracy = train(model, device, train_loader, optimizer, epoch, scheduler=scheduler)
+    test_loss, test_accuracy = test(model, device, test_loader)
+    print(f"Epoch {epoch}: Train loss {train_loss:.4f}, Train acc {train_accuracy:.2f}%, Test loss {test_loss:.4f}, Test acc {test_accuracy:.2f}%")
 
 import matplotlib.pyplot as plt
 fig, axs = plt.subplots(2,2,figsize=(15,10))
-axs[0, 0].plot(t)
+# Plot epoch-level training loss if available, otherwise per-batch
+if len(train_losses_epoch) > 0:
+    axs[0, 0].plot(train_losses_epoch)
+else:
+    axs[0, 0].plot(train_losses)
 axs[0, 0].set_title("Training Loss")
 axs[1, 0].plot(train_acc)
 axs[1, 0].set_title("Training Accuracy")
