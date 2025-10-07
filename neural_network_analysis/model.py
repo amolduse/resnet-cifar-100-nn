@@ -30,7 +30,7 @@ class Net(nn.Module):
         self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
         # Final linear layer: transforms pooled features to output logits
         self.fc = nn.Linear(64, num_classes)
-        self.dropout_fc = nn.Dropout(0.2)
+        self.dropout_fc = nn.Dropout(0.4)
 
     # Helper function to stack blocks into a layer
     def _make_layer(self, block, out_channels, blocks, stride=1):

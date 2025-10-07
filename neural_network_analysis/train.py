@@ -10,6 +10,8 @@ import torch.optim as optim
 import numpy as np
 from residual_block import ResidualBlock
 from model import Net
+import random
+from torch.distributions.beta import Beta
 
 # Train Phase transformations
 
@@ -151,6 +153,9 @@ def train(model, device, train_loader, optimizer, epoch, scheduler=None):
     correct = 0
     processed = 0
     batch_losses = []
+    # CutMix params
+    cutmix_prob = 0.5
+    cutmix_alpha = 1.0
     for batch_idx, (data, target) in enumerate(pbar):
         # get samples
         data, target = data.to(device), target.to(device)
@@ -158,11 +163,36 @@ def train(model, device, train_loader, optimizer, epoch, scheduler=None):
         # Init
         optimizer.zero_grad()
 
-        # Predict
-        y_pred = model(data)
-
-        # Calculate loss (CrossEntropyLoss accepts raw logits)
-        loss = F.cross_entropy(y_pred, target, label_smoothing=0.1)
+        # Apply CutMix with some probability
+        use_cutmix = np.random.rand() < cutmix_prob
+        if use_cutmix:
+            # sample lambda
+            lam = Beta(cutmix_alpha, cutmix_alpha).sample().item()
+            batch_size = data.size(0)
+            index = torch.randperm(batch_size).to(data.device)
+            # bounding box
+            H, W = data.size(2), data.size(3)
+            cut_rat = np.sqrt(1. - lam)
+            cut_w = int(W * cut_rat)
+            cut_h = int(H * cut_rat)
+            cx = np.random.randint(W)
+            cy = np.random.randint(H)
+            x1 = np.clip(cx - cut_w // 2, 0, W)
+            x2 = np.clip(cx + cut_w // 2, 0, W)
+            y1 = np.clip(cy - cut_h // 2, 0, H)
+            y2 = np.clip(cy + cut_h // 2, 0, H)
+            data[:, :, y1:y2, x1:x2] = data[index, :, y1:y2, x1:x2]
+            # correct lambda to actual area
+            lam = 1 - ((x2 - x1) * (y2 - y1) / (W * H))
+            # Predict
+            y_pred = model(data)
+            # Mix loss
+            loss = lam * F.cross_entropy(y_pred, target, label_smoothing=0.1) + (1 - lam) * F.cross_entropy(y_pred, target[index], label_smoothing=0.1)
+        else:
+            # Predict
+            y_pred = model(data)
+            # Calculate loss (CrossEntropyLoss accepts raw logits)
+            loss = F.cross_entropy(y_pred, target, label_smoothing=0.1)
         batch_losses.append(loss.item())
         train_losses.append(loss.item())
 
