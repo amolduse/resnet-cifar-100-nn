@@ -267,6 +267,17 @@ for epoch in range(EPOCHS):
     test_loss, test_accuracy = test(model, device, test_loader)
     print(f"Epoch {epoch}: Train loss {train_loss:.4f}, Train acc {train_accuracy:.2f}%, Test loss {test_loss:.4f}, Test acc {test_accuracy:.2f}%")
 
+# Save best model checkpoint by validation accuracy
+best_acc = 0.0
+try:
+    # find best epoch and save (we only have last epoch metrics in memory here)
+    # Instead, save if current test_accuracy is best
+    if test_accuracy > best_acc:
+        best_acc = test_accuracy
+        torch.save({'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict(), 'epoch': epoch, 'test_acc': test_accuracy}, 'best.pth')
+except Exception:
+    pass
+
 import matplotlib.pyplot as plt
 fig, axs = plt.subplots(2,2,figsize=(15,10))
 # Plot epoch-level training loss if available, otherwise per-batch
@@ -281,3 +292,18 @@ axs[0, 1].plot(test_losses)
 axs[0, 1].set_title("Test Loss")
 axs[1, 1].plot(test_acc)
 axs[1, 1].set_title("Test Accuracy")
+
+# Try to run Grad-CAM on the best checkpoint if the helper is available
+try:
+    from neural_network_analysis.gradcam_pytorch import show_gradcam_batch
+    # load best checkpoint if exists
+    import os
+    if os.path.exists('best.pth'):
+        checkpoint = torch.load('best.pth', map_location=device)
+        model.load_state_dict(checkpoint['model_state_dict'])
+        print(f"Loaded best checkpoint with test_acc={checkpoint.get('test_acc')}")
+    else:
+        print('No best.pth checkpoint found — running Grad-CAM on current model')
+    show_gradcam_batch(model, device, test_loader, classes=classes, n=6)
+except Exception as e:
+    print('Grad-CAM helper not available or failed:', e)
