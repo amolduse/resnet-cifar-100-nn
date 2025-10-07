@@ -14,19 +14,20 @@ from model import Net
 # Train Phase transformations
 
 train_transforms = A.Compose([
-  A.HorizontalFlip(p=0.5),
-  A.ShiftScaleRotate(shift_limit=0.15, scale_limit=0.2, rotate_limit=25, p=0.5),
-        A.CoarseDropout(
-                    max_holes=1,           # Drop only one large region
-                    max_height=16,         # Max size for a CIFAR image (32x32)
-                    max_width=16,          # Max size for a CIFAR image (32x32)
-                    min_height=16,          # Min size
-                    min_width=16,           # Min size
-                    # Use CIFAR-100 mean as fill value (scaled to [0,255])
-                    fill_value=tuple([int(x * 255) for x in [0.5071, 0.4867, 0.4408]]),
-                    p=0.3                  # 30% chance of applying
-            ),
-        A.Normalize((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761)), # CIFAR-100 mean/std
+    A.HorizontalFlip(p=0.5),
+    A.ShiftScaleRotate(shift_limit=0.15, scale_limit=0.2, rotate_limit=25, p=0.5),
+    A.RandomCrop(32, 32),     
+    A.CoarseDropout(
+        max_holes=1,           # Drop only one large region
+        max_height=16,         # Max size for a CIFAR image (32x32)
+        max_width=16,          # Max size for a CIFAR image (32x32)
+        min_height=16,          # Min size
+        min_width=16,           # Min size
+        # Use CIFAR-100 mean as fill value (scaled to [0,255])
+        fill_value=tuple([int(x * 255) for x in [0.5071, 0.4867, 0.4408]]),
+        p=0.3                  # 30% chance of applying
+    ),
+    A.Normalize((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761)), # CIFAR-100 mean/std
   ToTensorV2(),
 ])
 
@@ -103,6 +104,7 @@ print(labels.shape)
 
 # Function to show an image
 def imshow(img):
+
     # img: torch.Tensor (C,H,W) normalized with CIFAR-100 mean/std
     img = img.clone().cpu()
     npimg = img.numpy()
@@ -160,7 +162,7 @@ def train(model, device, train_loader, optimizer, epoch, scheduler=None):
         y_pred = model(data)
 
         # Calculate loss (CrossEntropyLoss accepts raw logits)
-        loss = F.cross_entropy(y_pred, target)
+        loss = F.cross_entropy(y_pred, target, label_smoothing=0.1)
         batch_losses.append(loss.item())
         train_losses.append(loss.item())
 
