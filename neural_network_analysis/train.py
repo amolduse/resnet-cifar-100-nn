@@ -8,29 +8,47 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 import numpy as np
-from residual_block import ResidualBlock
-from model import Net
 import random
+import os
 from torch.distributions.beta import Beta
+from huggingface_hub import PyTorchModelHubMixin
+from huggingface_hub import notebook_login
+from huggingface_hub import HfApi
+import os, json
+from model import Net
+from residual_block import ResidualBlock
+
+# Define your Hugging Face username and the desired model name
+# Make sure 'your-username' is replaced with your actual Hugging Face username
+hf_username = "AmolDuse"
+model_name = "era-v4-resnet-cifar-100" # Choose a descriptive name
+notebook_login()
+
+# Create a directory to save the model files
+model_dir = f"./{model_name}"
+os.makedirs(model_dir, exist_ok=True)
 
 # Train Phase transformations
 
 train_transforms = A.Compose([
+    A.PadIfNeeded(min_height=40, min_width=40, border_mode=0, value=0, p=1.0),  # Pad first
+    A.RandomCrop(32, 32, p=1.0),  # Then crop
     A.HorizontalFlip(p=0.5),
-    A.ShiftScaleRotate(shift_limit=0.15, scale_limit=0.2, rotate_limit=25, p=0.5),
-    A.RandomCrop(32, 32),     
-    A.CoarseDropout(
-        max_holes=1,           # Drop only one large region
-        max_height=16,         # Max size for a CIFAR image (32x32)
-        max_width=16,          # Max size for a CIFAR image (32x32)
-        min_height=16,          # Min size
-        min_width=16,           # Min size
-        # Use CIFAR-100 mean as fill value (scaled to [0,255])
-        fill_value=tuple([int(x * 255) for x in [0.5071, 0.4867, 0.4408]]),
-        p=0.3                  # 30% chance of applying
-    ),
-    A.Normalize((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761)), # CIFAR-100 mean/std
-  ToTensorV2(),
+    A.ShiftScaleRotate(shift_limit=0.1, scale_limit=0.15, rotate_limit=15, p=0.5),
+    A.OneOf([
+        A.CoarseDropout(
+            max_holes=1,
+            max_height=16,
+            max_width=16,
+            min_height=8,
+            min_width=8,
+            fill_value=tuple([int(x * 255) for x in [0.5071, 0.4867, 0.4408]]),
+            p=1.0
+        ),
+        A.GaussNoise(var_limit=(10.0, 50.0), p=1.0),
+    ], p=0.3),
+    A.Normalize((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761)),
+    ToTensorV2(),
 ])
 
 def transform_wrapper(pil_img):
@@ -131,11 +149,11 @@ print(device)
 if use_cuda:
     torch.backends.cudnn.benchmark = True
 
-def ResNet44_44(num_classes=100):
-    return Net(ResidualBlock, [7, 7, 7], num_classes=num_classes)   # depth = 44
+def ResNet_44(num_classes=100):
+    return Net(ResidualBlock, [5, 5, 5, 5], num_classes=num_classes)   # depth = 44
 
 # Create model once and ensure num_classes=100
-model = ResNet44_44(num_classes=100).to(device)
+model = ResNet_44(num_classes=100).to(device)
 summary(model, input_size=(3, 32, 32))
 
 # Training and Testing
@@ -187,7 +205,7 @@ def train(model, device, train_loader, optimizer, epoch, scheduler=None):
             # Predict
             y_pred = model(data)
             # Mix loss
-            loss = lam * F.cross_entropy(y_pred, target, label_smoothing=0.1) + (1 - lam) * F.cross_entropy(y_pred, target[index], label_smoothing=0.1)
+            loss = lam * F.cross_entropy(y_pred, target) + (1 - lam) * F.cross_entropy(y_pred, target[index])
         else:
             # Predict
             y_pred = model(data)
@@ -261,22 +279,50 @@ scheduler = OneCycleLR(
     final_div_factor=100.
 )
 
+best_acc = 0.0
+
 for epoch in range(EPOCHS):
     print("EPOCH:", epoch)
     train_loss, train_accuracy = train(model, device, train_loader, optimizer, epoch, scheduler=scheduler)
     test_loss, test_accuracy = test(model, device, test_loader)
     print(f"Epoch {epoch}: Train loss {train_loss:.4f}, Train acc {train_accuracy:.2f}%, Test loss {test_loss:.4f}, Test acc {test_accuracy:.2f}%")
 
-# Save best model checkpoint by validation accuracy
-best_acc = 0.0
-try:
-    # find best epoch and save (we only have last epoch metrics in memory here)
-    # Instead, save if current test_accuracy is best
-    if test_accuracy > best_acc:
-        best_acc = test_accuracy
-        torch.save({'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict(), 'epoch': epoch, 'test_acc': test_accuracy}, 'best.pth')
-except Exception:
-    pass
+    # Save best model checkpoint by validation accuracy
+    try:
+        # find best epoch and save (we only have last epoch metrics in memory here)
+        # Instead, save if current test_accuracy is best
+        if test_accuracy > best_acc:
+            best_acc = test_accuracy
+            #torch.save(model.state_dict(), os.path.join(model_dir, "pytorch_model.bin"))
+            torch.save({'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict(), 'epoch': epoch, 'test_acc': test_accuracy}, os.path.join(model_dir, "pytorch_model.pt"))
+    
+            if best_acc > 50.0:
+              # Save the configuration if you have any specific to your model
+              # For a simple custom model, this might not be strictly necessary but is good practice
+              # Example: Save a dictionary with num_classes
+              config = {"num_classes": 100}
+              with open(os.path.join(model_dir, "config.json"), "w") as f:
+                  json.dump(config, f)
+
+              repo_id = f"{hf_username}/{model_name}"
+              # After training, save and push:
+              # Save the model using save_pretrained which handles model saving in the correct format for the hub
+              # model.save_pretrained(model_name) # This saves as model.safetensors by default
+              # Explicitly add the pytorch_model.bin file before pushing
+              api = HfApi()
+              api.upload_file(
+                  path_or_fileobj=os.path.join(model_dir, "pytorch_model.pt"),
+                  path_in_repo="pytorch_model.pt",
+                  repo_id=repo_id,
+                  repo_type="model",
+              )
+
+              # You can still push other files saved with save_pretrained or manually
+              # model.push_to_hub(f"{repo_id}") # This will push other changes like config.json or README if saved
+
+              print(f"Model state dictionary saved locally to {os.path.join(model_dir, 'pytorch_model.pt')} and uploaded to https://huggingface.co/{repo_id}")
+    except Exception:
+      pass
 
 import matplotlib.pyplot as plt
 fig, axs = plt.subplots(2,2,figsize=(15,10))

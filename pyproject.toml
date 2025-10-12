@@ -12,7 +12,8 @@ dependencies = [
     "torchsummary",
     "tqdm",
     "albumentations",
-    "grad-cam"
+    "grad-cam",
+    "huggingface_hub"
 ]
 
 [build-system]

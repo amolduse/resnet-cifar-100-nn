@@ -57,9 +57,101 @@ def show_gradcam_batch(model, device, loader, classes=None, target_layer=None, n
         im = np.transpose(im, (1,2,0))
         imgs_vis.append(im)
 
-    cam = GradCAM(model=model, target_layer=target_layer, use_cuda=(device.type=='cuda'))
+    # Try to detect installed grad-cam version (helpful for debugging)
+    try:
+        from importlib.metadata import version as _get_version
+    except Exception:
+        try:
+            from importlib_metadata import version as _get_version
+        except Exception:
+            _get_version = None
+
+    gradcam_version = None
+    if _get_version is not None:
+        try:
+            gradcam_version = _get_version('grad-cam')
+        except Exception:
+            gradcam_version = None
+
+    if gradcam_version is not None:
+        print(f"[grad-cam] detected version: {gradcam_version}")
+
+    # pytorch-grad-cam expects a list of target layers (target_layers)
+    cam = GradCAM(model=model, target_layers=[target_layer], use_cuda=(device.type == 'cuda'))
     targets = [ClassifierOutputTarget(int(labels[i].item())) for i in range(len(labels))]
-    grayscale_cams = cam(input_tensor=images, targets=targets)
+
+    # Try multiple call signatures to handle different grad-cam versions
+    call_errors = []
+    grayscale_cams = None
+    call_attempts = [
+        lambda: cam(input_tensor=images, targets=targets),
+        lambda: cam(input_tensor=images),
+        lambda: cam(images, targets=targets),
+        lambda: cam(images),
+        lambda: cam(input_tensor=images, targets=None),
+    ]
+
+    for attempt in call_attempts:
+        try:
+            grayscale_cams = attempt()
+            break
+        except Exception as e:
+            call_errors.append(str(e))
+
+    if grayscale_cams is None:
+        msg = 'Failed to invoke GradCAM with tried signatures. Errors:\n' + '\n'.join(call_errors)
+        if gradcam_version is None:
+            msg += '\nAlso failed to detect installed grad-cam version. Try: pip install grad-cam>=1.4.3'
+        else:
+            msg += f'\nDetected grad-cam version: {gradcam_version}. If incompatible, try: pip install -U grad-cam'
+        raise RuntimeError(msg)
+
+    # Normalize the returned value to a numpy array of shape (B, H, W)
+    def _to_numpy(x):
+        if isinstance(x, np.ndarray):
+            return x
+        if isinstance(x, torch.Tensor):
+            return x.detach().cpu().numpy()
+        if isinstance(x, (list, tuple)):
+            # If it's a list of arrays/tensors, try to convert/stack sensibly
+            arrs = []
+            for elem in x:
+                if isinstance(elem, (np.ndarray, torch.Tensor)):
+                    arrs.append(_to_numpy(elem))
+                elif isinstance(elem, (list, tuple)) and len(elem) > 0:
+                    arrs.append(_to_numpy(elem[0]))
+                else:
+                    raise RuntimeError(f'Unexpected element type in GradCAM return: {type(elem)}')
+            # If arrs contains a single 3D array (B,H,W), return it
+            if len(arrs) == 1 and arrs[0].ndim == 3:
+                return arrs[0]
+            # If arrs is a list of 2D arrays (H,W) per sample, stack into (B,H,W)
+            if all(a.ndim == 2 for a in arrs):
+                return np.stack(arrs, axis=0)
+            # If arrs holds multiple layers (n_layers, B, H, W) or (B, n_layers, H, W), try to merge
+            try:
+                return np.stack(arrs, axis=0)
+            except Exception:
+                raise RuntimeError('Unable to normalize GradCAM return to a numpy array')
+        raise RuntimeError(f'Unsupported GradCAM return type: {type(x)}')
+
+    grayscale_cams = _to_numpy(grayscale_cams)
+
+    # If we got 4 dims (possible shapes: B, n_layers, H, W) or (n_layers, B, H, W), convert to (B,H,W)
+    if grayscale_cams.ndim == 4:
+        b = imgs_np.shape[0]
+        if grayscale_cams.shape[0] == b:
+            # (B, n_layers, H, W) -> average over layers
+            grayscale_cams = grayscale_cams.mean(axis=1)
+        elif grayscale_cams.shape[1] == b:
+            # (n_layers, B, H, W) -> take mean over layers
+            grayscale_cams = grayscale_cams.mean(axis=0)
+        else:
+            # fallback: mean across first axis
+            grayscale_cams = grayscale_cams.mean(axis=0)
+
+    if grayscale_cams.ndim != 3:
+        raise RuntimeError(f'After normalization, expected grayscale_cams to be 3D (B,H,W); got shape {grayscale_cams.shape}')
 
     plt.figure(figsize=(12, 3*n))
     for i in range(n):
